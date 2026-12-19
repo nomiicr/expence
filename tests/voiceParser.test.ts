@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseVoice, extractAmount } from '../src/lib/voiceParser.ts';
+import { parseVoice, parseVoiceMulti, extractAmount } from '../src/lib/voiceParser.ts';
 import { DEFAULT_CATEGORIES } from '../src/lib/categories.ts';
 
 const cats = DEFAULT_CATEGORIES.map((c) => ({ key: c.key, type: c.type, keywords: c.keywords }));
@@ -33,4 +33,20 @@ test('mujhe do is not an amount', () => {
   assert.equal(extractAmount('mujhe do'), null);
   assert.equal(extractAmount('do sau pachas'), 250);
   assert.equal(extractAmount('teen hazar paanch sau'), 3500);
+});
+
+test('multi: three entries in one sentence', () => {
+  const r = parseVoiceMulti('maine 1800 rupay ki machli khai maine 200 rupay ka petrol dalwaya aur apne bete ko doctor ke pass le gaya 1700 rupay lage', cats);
+  assert.deepEqual(r.map((x) => [x.amount, x.categoryKey]), [[1800, 'food'], [200, 'fuel'], [1700, 'health']]);
+});
+
+test('multi: single entry stays single', () => {
+  const r = parseVoiceMulti('200 ka petrol', cats);
+  assert.equal(r.length, 1);
+  assert.equal(r[0].amount, 200);
+});
+
+test('multi: comma separated, amount after words', () => {
+  const r = parseVoiceMulti('machli 1800, petrol 200, doctor 1700', cats);
+  assert.deepEqual(r.map((x) => [x.amount, x.categoryKey]), [[1800, 'food'], [200, 'fuel'], [1700, 'health']]);
 });

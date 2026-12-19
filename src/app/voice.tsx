@@ -44,33 +44,47 @@ export default function VoiceScreen() {
     await afterChange();
   }
 
+  const [advanced, setAdvanced] = useState(false);
+
   return (
     <Screen header={<Header title={t('voiceAi')} />} padBottom={40}>
-      <Card style={{ gap: 10 }}>
+      <Card style={{ gap: 8 }}>
         <Row gap={12}>
-          <IconBubble name="sparkles" color={palette.extra} />
+          <IconBubble name={hasKey && status?.ok ? 'checkmark-circle' : 'sparkles'} color={hasKey && status?.ok ? palette.income : palette.extra} />
           <Txt v="title" style={{ flex: 1 }}>
             {t('geminiTitle')}
           </Txt>
         </Row>
         <Txt v="caption" muted>
-          {t('geminiIntro')}
+          {status?.ok ? t('aiWorking') : t('aiHowTo')}
         </Txt>
-        <Button title="aistudio.google.com" kind="ghost" small icon="open-outline" onPress={() => Linking.openURL('https://aistudio.google.com/apikey')} />
       </Card>
 
-      <Card style={{ gap: 12 }}>
+      <Card style={{ gap: 10 }}>
+        <Txt v="title">{t('aiStep1')}</Txt>
+        <Txt v="caption" muted>
+          {t('aiStep1Body')}
+        </Txt>
+        <Button title={t('aiOpen')} kind="soft" icon="open-outline" onPress={() => Linking.openURL('https://aistudio.google.com/apikey')} />
+      </Card>
+
+      <Card style={{ gap: 10 }}>
+        <Txt v="title">{t('aiStep2')}</Txt>
+        <Txt v="caption" muted>
+          {t('aiStep2Body')}
+        </Txt>
         <Field
-          label={t('geminiKey')}
           value={key}
           onChangeText={setKey}
-          placeholder={hasKey ? '••••••••••••••••' : 'AIza…'}
-          secureTextEntry
+          placeholder={hasKey ? '••••••••••••••••  (saved)' : 'AIza…'}
           autoCapitalize="none"
           autoCorrect={false}
           style={{ textAlign: 'left' }}
         />
-        <Field label={t('geminiModel')} value={model} onChangeText={setModel} autoCapitalize="none" autoCorrect={false} style={{ textAlign: 'left' }} />
+      </Card>
+
+      <Card style={{ gap: 10 }}>
+        <Txt v="title">{t('aiStep3')}</Txt>
         <Button title={t('geminiTest')} icon="flash" onPress={saveAndTest} disabled={testing || (!hasKey && !key.trim())} />
         {testing ? <ActivityIndicator color={palette.primary} /> : null}
         {status ? (
@@ -80,6 +94,13 @@ export default function VoiceScreen() {
         ) : null}
         {hasKey ? <Button title={t('removeKey')} kind="danger" icon="trash" small onPress={removeKey} /> : null}
       </Card>
+
+      <Button title={t('aiAdvanced')} kind="ghost" small onPress={() => setAdvanced((a) => !a)} />
+      {advanced ? (
+        <Card>
+          <Field label={t('geminiModel')} value={model} onChangeText={setModel} autoCapitalize="none" autoCorrect={false} style={{ textAlign: 'left' }} />
+        </Card>
+      ) : null}
 
       <Card>
         <Txt v="caption" muted>

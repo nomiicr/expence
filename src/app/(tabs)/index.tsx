@@ -10,7 +10,8 @@ import { TxRow } from '@/components/TxRow';
 import { computeBudget, type BudgetLevel } from '@/lib/budget';
 import { summarize } from '@/lib/stats';
 import { endOfDay, endOfMonth, monthName, startOfDay, startOfMonth } from '@/lib/dates';
-import { countNeedsReview, getBudget, latestBalances, listTransactions } from '@/db/repo';
+import { countNeedsReview, getBudget, latestBalances, listSenders, listTransactions } from '@/db/repo';
+import { getGeminiKey } from '@/lib/gemini';
 import type { StringKey } from '@/i18n/strings';
 
 const LEVEL_TEXT: Record<BudgetLevel, StringKey> = {
@@ -25,14 +26,16 @@ export default function Home() {
   const { palette, t, fmt, settings, isRTL } = useApp();
   const { data } = useData(async (db) => {
     const now = new Date();
-    const [budget, monthTx, recent, balances, review] = await Promise.all([
+    const [budget, monthTx, recent, balances, review, senders, key] = await Promise.all([
       getBudget(db),
       listTransactions(db, { from: startOfMonth(now), to: endOfMonth(now) }),
       listTransactions(db, { limit: 6 }),
       latestBalances(db),
       countNeedsReview(db),
+      listSenders(db),
+      getGeminiKey(),
     ]);
-    return { budget, monthTx, recent, balances, review, now };
+    return { budget, monthTx, recent, balances, review, now, smsOn: senders.some((x) => x.enabled), aiOn: !!key };
   });
 
   const now = data?.now ?? new Date();
@@ -61,22 +64,6 @@ export default function Home() {
           </Txt>
           <Txt v="h1">{t('appName')}</Txt>
         </View>
-        <Pressable
-          onPress={() => router.push({ pathname: '/add', params: { voice: '1' } })}
-          style={({ pressed }) => ({
-            width: 46,
-            height: 46,
-            borderRadius: 16,
-            backgroundColor: palette.surface,
-            borderWidth: 1,
-            borderColor: palette.border,
-            alignItems: 'center',
-            justifyContent: 'center',
-            opacity: pressed ? 0.7 : 1,
-          })}
-        >
-          <Ionicons name="mic" size={22} color={palette.primary} />
-        </Pressable>
       </Row>
 
       {/* hero budget card */}
@@ -149,6 +136,37 @@ export default function Home() {
           </>
         )}
       </LinearGradient>
+
+      {/* speak */}
+      <Pressable onPress={() => router.push({ pathname: '/add', params: { voice: '1' } })}>
+        <LinearGradient colors={[palette.primary, palette.primaryAlt]} start={{ x: 0, y: 0 }} end={{ x: 1, y: 0 }} style={{ borderRadius: 24, padding: 16 }}>
+          <Row gap={14}>
+            <View style={{ width: 52, height: 52, borderRadius: 26, backgroundColor: 'rgba(255,255,255,0.22)', alignItems: 'center', justifyContent: 'center' }}>
+              <Ionicons name="mic" size={28} color="#fff" />
+            </View>
+            <View style={{ flex: 1 }}>
+              <Txt v="title" color="#fff">
+                {t('homeSpeak')}
+              </Txt>
+              <Txt v="caption" color="rgba(255,255,255,0.9)">
+                {t('homeSpeakHint')}
+              </Txt>
+            </View>
+          </Row>
+        </LinearGradient>
+      </Pressable>
+
+      {/* getting started */}
+      {data && (status.level === 'none' || !data.smsOn || !data.aiOn) ? (
+        <Card style={{ gap: 4 }}>
+          <Txt v="title" style={{ marginBottom: 6 }}>
+            {t('getStarted')}
+          </Txt>
+          <StepRow done={status.level !== 'none'} title={t('stepBudget')} onPress={() => router.push('/budget')} />
+          <StepRow done={data.smsOn} title={t('stepSms')} onPress={() => router.push('/sms')} />
+          <StepRow done={data.aiOn} title={t('stepAi')} onPress={() => router.push('/voice')} />
+        </Card>
+      ) : null}
 
       {/* today */}
       {status.level !== 'none' ? (
@@ -259,5 +277,20 @@ function MiniStat({ label, value, icon, color }: { label: string; value: string;
         {value}
       </Txt>
     </Card>
+  );
+}
+
+function StepRow({ done, title, onPress }: { done: boolean; title: string; onPress: () => void }) {
+  const { palette } = useApp();
+  return (
+    <Pressable onPress={onPress} style={({ pressed }) => ({ opacity: pressed ? 0.7 : 1, paddingVertical: 8 })}>
+      <Row gap={12}>
+        <Ionicons name={done ? 'checkmark-circle' : 'ellipse-outline'} size={24} color={done ? palette.income : palette.textMuted} />
+        <Txt v="body" style={{ flex: 1, textDecorationLine: done ? 'line-through' : 'none', opacity: done ? 0.6 : 1 }}>
+          {title}
+        </Txt>
+        {!done ? <Ionicons name="chevron-forward" size={18} color={palette.textMuted} /> : null}
+      </Row>
+    </Pressable>
   );
 }

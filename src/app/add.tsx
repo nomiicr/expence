@@ -9,13 +9,18 @@ import { ExpoSpeechRecognitionModule, useSpeechRecognitionEvent } from 'expo-spe
 import { useApp } from '@/state/app';
 import { Button, Card, Chip, Field, IconBubble, Row, Segmented, Txt, type IconName } from '@/components/ui';
 import { parseAmountInput } from '@/lib/money';
-import { parseVoice } from '@/lib/voiceParser';
+import { parseVoiceMulti } from '@/lib/voiceParser';
 import { askGemini, getGeminiKey } from '@/lib/gemini';
 import { categoryColors } from '@/theme/colors';
 import { DAY_MS, formatDate, isSameDay, startOfDay } from '@/lib/dates';
 import { addCategory, addTransaction, deleteTransaction, getTransaction, listCategories, updateTransaction, type TxSource, type TxType } from '@/db/repo';
 
 type VoiceState = 'idle' | 'listening' | 'thinking';
+type Draft = { amount: number; type: TxType; categoryKey: string | null; note: string };
+type SavedRow = { id: number; amount: number; name: string; icon: string; color: string; review: boolean };
+
+// errors after which listening cannot continue
+const FATAL_ERRORS = new Set(['not-allowed', 'service-not-allowed', 'language-not-supported', 'bad-grammar']);
 
 export default function AddScreen() {
   const params = useLocalSearchParams<{ id?: string; voice?: string; type?: TxType }>();
@@ -35,9 +40,19 @@ export default function AddScreen() {
   const [voiceLang, setVoiceLang] = useState<'ur' | 'en'>(settings.lang);
   const [transcript, setTranscript] = useState('');
   const [voiceMsg, setVoiceMsg] = useState<string | null>(null);
-  const [savedInfo, setSavedInfo] = useState<{ id: number; text: string } | null>(null);
-  const finalHandled = useRef(false);
-  const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [saved, setSaved] = useState<SavedRow[] | null>(null);
+  const [hasKey, setHasKey] = useState(false);
+  const [showManual, setShowManual] = useState(!!editId || params.voice !== '1');
+  const [showMore, setShowMore] = useState(!!editId);
+  // continuous listening: the recogniser stops by itself after a short silence, so we restart it
+  // until the user taps Done
+  const wantListening = useRef(false);
+  const finishing = useRef(false);
+  const acc = useRef('');
+  const interim = useRef('');
+  const failures = useRef(0);
+  const restartTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const finishTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // load the entry when editing
   useEffect(() => {
@@ -56,9 +71,13 @@ export default function AddScreen() {
 
   // start listening right away when opened from a mic button
   useEffect(() => {
+    getGeminiKey().then((k) => setHasKey(!!k));
     if (params.voice === '1' && !editId) startListening();
     return () => {
-      if (closeTimer.current) clearTimeout(closeTimer.current);
+      wantListening.current = false;
+      finishing.current = false;
+      if (restartTimer.current) clearTimeout(restartTimer.current);
+      if (finishTimer.current) clearTimeout(finishTimer.current);
       ExpoSpeechRecognitionModule.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -68,24 +87,71 @@ export default function AddScreen() {
 
   useSpeechRecognitionEvent('result', (e) => {
     const text = e.results[0]?.transcript ?? '';
-    setTranscript(text);
-    if (e.isFinal && !finalHandled.current && text.trim()) {
-      finalHandled.current = true;
-      handleSpoken(text);
+    failures.current = 0;
+    if (e.isFinal) {
+      acc.current = `${acc.current} ${text}`.trim();
+      interim.current = '';
+      setTranscript(acc.current);
+    } else {
+      interim.current = text;
+      setTranscript(`${acc.current} ${text}`.trim());
     }
   });
   useSpeechRecognitionEvent('end', () => {
-    setVoice((v) => (v === 'listening' ? 'idle' : v));
+    if (wantListening.current) scheduleRestart();
+    else if (finishing.current) finishListening();
   });
   useSpeechRecognitionEvent('error', (e) => {
-    setVoice('idle');
-    if (e.error !== 'aborted' && e.error !== 'no-speech' && e.error !== 'speech-timeout') setVoiceMsg(t('voiceError', { error: e.message || e.error }));
+    if (FATAL_ERRORS.has(e.error)) {
+      wantListening.current = false;
+      setVoiceMsg(e.error === 'not-allowed' ? t('voicePermission') : t('voiceError', { error: e.message || e.error }));
+      finishListening();
+      return;
+    }
+    // silence / network blips: keep going, but give up after many failures in a row
+    if (wantListening.current) {
+      failures.current += 1;
+      if (failures.current > 8) {
+        wantListening.current = false;
+        setVoiceMsg(t('voiceError', { error: e.message || e.error }));
+        finishListening();
+      } else scheduleRestart();
+    }
   });
+
+  function scheduleRestart() {
+    if (restartTimer.current) clearTimeout(restartTimer.current);
+    restartTimer.current = setTimeout(() => {
+      if (wantListening.current) beginSession();
+    }, 350);
+  }
+
+  function beginSession() {
+    try {
+      ExpoSpeechRecognitionModule.start({
+        lang: voiceLang === 'ur' ? 'ur-PK' : 'en-US',
+        interimResults: true,
+        continuous: true,
+        androidIntentOptions: {
+          EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS: 20000,
+          EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS: 20000,
+          EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS: 60000,
+        },
+      });
+    } catch (err) {
+      wantListening.current = false;
+      setVoice('idle');
+      setVoiceMsg(t('voiceError', { error: err instanceof Error ? err.message : String(err) }));
+    }
+  }
 
   async function startListening() {
     setVoiceMsg(null);
+    setSaved(null);
     setTranscript('');
-    finalHandled.current = false;
+    acc.current = '';
+    interim.current = '';
+    failures.current = 0;
     try {
       const perm = await ExpoSpeechRecognitionModule.requestPermissionsAsync();
       if (!perm.granted) {
@@ -93,94 +159,130 @@ export default function AddScreen() {
         return;
       }
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+      wantListening.current = true;
+      finishing.current = false;
       setVoice('listening');
-      ExpoSpeechRecognitionModule.start({ lang: voiceLang === 'ur' ? 'ur-PK' : 'en-US', interimResults: true, continuous: false });
+      beginSession();
     } catch (e) {
+      wantListening.current = false;
       setVoice('idle');
       setVoiceMsg(t('voiceError', { error: e instanceof Error ? e.message : String(e) }));
     }
   }
 
+  /** The user tapped Done (or listening failed): stop the recogniser, then process what was heard. */
   function stopListening() {
+    wantListening.current = false;
+    if (restartTimer.current) clearTimeout(restartTimer.current);
+    finishing.current = true;
+    setVoice('thinking');
     ExpoSpeechRecognitionModule.stop();
+    // safety net in case no 'end' event arrives
+    if (finishTimer.current) clearTimeout(finishTimer.current);
+    finishTimer.current = setTimeout(finishListening, 1500);
+  }
+
+  function finishListening() {
+    if (finishTimer.current) clearTimeout(finishTimer.current);
+    finishing.current = false;
+    wantListening.current = false;
+    const text = `${acc.current} ${interim.current}`.trim();
+    acc.current = '';
+    interim.current = '';
+    if (!text) {
+      setVoice('idle');
+      return;
+    }
+    setTranscript(text);
+    handleSpoken(text);
+  }
+
+  async function resolveAi(text: string): Promise<Draft[]> {
+    if (!(await getGeminiKey())) return [];
+    try {
+      const ai = await askGemini(
+        text,
+        categories.map((c) => ({ key: c.key, nameEn: c.nameEn, type: c.type })),
+        settings.geminiModel,
+      );
+      const created = new Map<string, string>();
+      const out: Draft[] = [];
+      for (const e of ai) {
+        if (!e.amount) continue;
+        let key = e.categoryKey;
+        if (!key && e.newCategory) {
+          const nk = e.newCategory.nameEn.toLowerCase();
+          let made = created.get(nk);
+          if (!made) {
+            const id = await addCategory(db, {
+              nameEn: e.newCategory.nameEn,
+              nameUr: e.newCategory.nameUr,
+              icon: e.newCategory.icon,
+              color: categoryColors[Math.floor(Math.random() * categoryColors.length)],
+              type: e.type,
+            });
+            made = (await listCategories(db)).find((c) => c.id === id)?.key;
+            if (made) created.set(nk, made);
+          }
+          key = made ?? null;
+        }
+        out.push({ amount: e.amount, type: e.type, categoryKey: key, note: e.note || '' });
+      }
+      return out;
+    } catch {
+      return []; // offline, quota or a bad key: use the offline rules instead
+    }
   }
 
   async function handleSpoken(text: string) {
     setVoice('thinking');
-    const voiceCats = categories.map((c) => ({ key: c.key, type: c.type, keywords: [...c.keywords, c.nameEn.toLowerCase(), c.nameUr] }));
-    const r = parseVoice(text, voiceCats);
-    let amount = r.amount;
-    let catKey = r.categoryKey;
-    let txType = r.type;
+    let drafts = await resolveAi(text);
+    if (!drafts.length) {
+      const voiceCats = categories.map((c) => ({ key: c.key, type: c.type, keywords: [...c.keywords, c.nameEn.toLowerCase(), c.nameUr] }));
+      drafts = parseVoiceMulti(text, voiceCats)
+        .filter((r) => r.amount)
+        .map((r) => ({ amount: r.amount as number, type: r.type, categoryKey: r.categoryKey, note: r.note }));
+    }
 
-    if (!r.confident && (await getGeminiKey())) {
-      try {
-        const ai = await askGemini(
-          text,
-          categories.map((c) => ({ key: c.key, nameEn: c.nameEn, type: c.type })),
-          settings.geminiModel,
-        );
-        amount = amount ?? ai.amount;
-        if (!catKey) {
-          txType = ai.type;
-          catKey = ai.categoryKey;
-          if (!catKey && ai.newCategory) {
-            // the AI suggested a category that does not exist yet: create it
-            const id = await addCategory(db, {
-              nameEn: ai.newCategory.nameEn,
-              nameUr: ai.newCategory.nameUr,
-              icon: ai.newCategory.icon,
-              color: categoryColors[Math.floor(Math.random() * categoryColors.length)],
-              type: ai.type,
-            });
-            const fresh = await listCategories(db);
-            catKey = fresh.find((c) => c.id === id)?.key ?? null;
-          }
-        }
-      } catch {
-        // offline or quota: fall back to whatever the rules found
-      }
+    if (!drafts.length || editId) {
+      setNote(text.trim());
+      setSource('voice');
+      setShowManual(true);
+      setVoiceMsg(t('voiceNoAmount', { text: text.trim() }));
+      setVoice('idle');
+      return;
     }
 
     const all = await listCategories(db);
-    const cat = catKey ? all.find((c) => c.key === catKey) : undefined;
-    const finalType = cat?.type ?? txType;
-    setType(finalType);
-    setNote(text.trim());
-    setSource('voice');
-    if (amount) setAmountText(String(amount));
-    if (cat) setCategoryId(cat.id);
-
-    if (amount && cat && !editId) {
+    const rows: SavedRow[] = [];
+    for (const d of drafts) {
+      const cat = d.categoryKey ? all.find((c) => c.key === d.categoryKey) : undefined;
+      const finalType = cat?.type ?? d.type;
+      const fallback = all.find((c) => c.key === (finalType === 'income' ? 'other_income' : 'other'));
+      const use = cat ?? fallback;
       const id = await addTransaction(db, {
-        amount,
+        amount: d.amount,
         type: finalType,
-        categoryId: cat.id,
-        note: text.trim(),
+        categoryId: use?.id ?? null,
+        note: d.note || null,
         date: Date.now(),
         source: 'voice',
+        needsReview: !cat,
       });
-      await afterChange();
-      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
-      if (id) {
-        setSavedInfo({ id, text: t('voiceSaved', { amount: fmt(amount), category: catName(cat) }) });
-        closeTimer.current = setTimeout(() => router.back(), 2600);
-      }
-    } else if (!amount) {
-      setVoiceMsg(t('voiceNoAmount', { text: text.trim() }));
-    } else {
-      setVoiceMsg(t('voiceFilled'));
+      if (id) rows.push({ id, amount: d.amount, name: use ? catName(use) : '', icon: use?.icon ?? 'pricetag', color: use?.color ?? palette.primary, review: !cat });
     }
+    await afterChange();
+    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+    setSaved(rows);
     setVoice('idle');
   }
 
   async function undoVoice() {
-    if (!savedInfo) return;
-    if (closeTimer.current) clearTimeout(closeTimer.current);
-    await deleteTransaction(db, savedInfo.id);
+    if (!saved) return;
+    for (const r of saved) await deleteTransaction(db, r.id);
     await afterChange();
-    setSavedInfo(null);
-    setVoiceMsg(t('voiceFilled'));
+    setSaved(null);
+    setTranscript('');
   }
 
   async function save() {
@@ -219,47 +321,85 @@ export default function AddScreen() {
         <ScrollView contentContainerStyle={{ padding: 16, gap: 16, paddingBottom: 40 }} keyboardShouldPersistTaps="handled">
           {/* voice card */}
           {!editId ? (
-            <LinearGradient colors={[palette.surface, palette.surface2]} style={{ borderRadius: 24, padding: 16, borderWidth: 1, borderColor: palette.border, gap: 12 }}>
-              {savedInfo ? (
-                <Row gap={12}>
-                  <IconBubble name="checkmark-circle" color={palette.income} />
-                  <Txt v="body" bold style={{ flex: 1 }}>
-                    {savedInfo.text}
-                  </Txt>
-                  <Button title={t('undo')} kind="soft" small onPress={undoVoice} />
-                </Row>
+            <LinearGradient colors={[palette.surface, palette.surface2]} style={{ borderRadius: 24, padding: 18, borderWidth: 1, borderColor: palette.border, gap: 14 }}>
+              {saved ? (
+                <View style={{ gap: 12 }}>
+                  <Row gap={10}>
+                    <IconBubble name="checkmark-circle" color={palette.income} />
+                    <Txt v="title" style={{ flex: 1 }}>
+                      {saved.length === 1 ? t('savedOne') : t('savedMany', { count: saved.length })}
+                    </Txt>
+                  </Row>
+                  {saved.map((r) => (
+                    <Row key={r.id} gap={10}>
+                      <IconBubble name={r.icon as IconName} color={r.color} size={34} />
+                      <View style={{ flex: 1 }}>
+                        <Txt v="body" bold lines={1}>
+                          {r.name}
+                        </Txt>
+                        {r.review ? (
+                          <Txt v="caption" color={palette.warning}>
+                            {t('checkCategory')}
+                          </Txt>
+                        ) : null}
+                      </View>
+                      <Txt v="body" num bold>
+                        {fmt(r.amount)}
+                      </Txt>
+                    </Row>
+                  ))}
+                  <Row gap={8}>
+                    <Button title={t('undo')} kind="soft" small onPress={undoVoice} style={{ flex: 1 }} />
+                    <Button title={t('speakMore')} kind="soft" icon="mic" small onPress={startListening} style={{ flex: 1 }} />
+                    <Button title={t('done')} icon="checkmark" small onPress={() => router.back()} style={{ flex: 1 }} />
+                  </Row>
+                </View>
               ) : (
                 <>
-                  <Row gap={14}>
+                  <View style={{ alignItems: 'center', gap: 12 }}>
                     <Pressable onPress={voice === 'listening' ? stopListening : startListening} disabled={voice === 'thinking'}>
                       <LinearGradient
-                        colors={voice === 'listening' ? [palette.expense, '#FB7185'] : [palette.primary, palette.primaryAlt]}
-                        style={{ width: 64, height: 64, borderRadius: 32, alignItems: 'center', justifyContent: 'center' }}
+                        colors={voice === 'listening' ? [palette.income, '#4ADE80'] : [palette.primary, palette.primaryAlt]}
+                        style={{ width: 92, height: 92, borderRadius: 46, alignItems: 'center', justifyContent: 'center' }}
                       >
-                        <Ionicons name={voice === 'listening' ? 'stop' : voice === 'thinking' ? 'hourglass' : 'mic'} size={28} color="#fff" />
+                        <Ionicons name={voice === 'listening' ? 'checkmark' : voice === 'thinking' ? 'hourglass' : 'mic'} size={42} color="#fff" />
                       </LinearGradient>
                     </Pressable>
-                    <View style={{ flex: 1, gap: 4 }}>
-                      <Txt v="title">{voice === 'listening' ? t('listening') : voice === 'thinking' ? t('thinking') : t('tapToSpeak')}</Txt>
-                      <Txt v="caption" muted>
-                        {transcript ? `“${transcript}”` : t('voiceExample')}
+                    <Txt v="title" center>
+                      {voice === 'listening' ? t('tapWhenDone') : voice === 'thinking' ? t('thinking') : t('tapToSpeak')}
+                    </Txt>
+                    <Txt v="caption" muted center>
+                      {transcript ? `“${transcript}”` : voice === 'listening' ? t('listening') : t('voiceExample')}
+                    </Txt>
+                  </View>
+                  {voice === 'idle' ? (
+                    <Row gap={8} justify="center">
+                      <Chip label="اردو" active={voiceLang === 'ur'} onPress={() => setVoiceLang('ur')} />
+                      <Chip label="English" active={voiceLang === 'en'} onPress={() => setVoiceLang('en')} />
+                    </Row>
+                  ) : null}
+                  <Pressable onPress={() => router.push('/voice')} style={{ alignSelf: 'center' }}>
+                    <Row gap={6}>
+                      <Ionicons name="sparkles" size={14} color={hasKey ? palette.income : palette.extra} />
+                      <Txt v="caption" color={hasKey ? palette.income : palette.extra}>
+                        {hasKey ? t('aiOn') : t('aiOff')}
                       </Txt>
-                    </View>
-                  </Row>
-                  <Row gap={8}>
-                    <Chip label="اردو" active={voiceLang === 'ur'} onPress={() => setVoiceLang('ur')} />
-                    <Chip label="English" active={voiceLang === 'en'} onPress={() => setVoiceLang('en')} />
-                  </Row>
+                    </Row>
+                  </Pressable>
                 </>
               )}
               {voiceMsg ? (
-                <Txt v="caption" color={palette.warning}>
+                <Txt v="caption" color={palette.warning} center>
                   {voiceMsg}
                 </Txt>
               ) : null}
             </LinearGradient>
           ) : null}
 
+          {!showManual ? <Button title={t('typeInstead')} kind="ghost" icon="create-outline" onPress={() => setShowManual(true)} /> : null}
+
+          {showManual ? (
+            <>
           <Segmented
             options={[
               { value: 'expense' as TxType, label: t('expense') },
@@ -343,6 +483,9 @@ export default function AddScreen() {
             </View>
           </View>
 
+          {!showMore ? <Button title={t('moreOptions')} kind="ghost" small icon="chevron-down" onPress={() => setShowMore(true)} /> : null}
+          {showMore ? (
+            <>
           <Field label={t('note')} value={note} onChangeText={setNote} placeholder={t('notePlaceholder')} />
 
           {/* date */}
@@ -383,7 +526,12 @@ export default function AddScreen() {
             </Row>
           </Card>
 
+            </>
+          ) : null}
+
           <Button title={t('save')} icon="checkmark" onPress={save} />
+            </>
+          ) : null}
         </ScrollView>
       </KeyboardAvoidingView>
     </SafeAreaView>

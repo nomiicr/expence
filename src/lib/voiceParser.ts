@@ -72,30 +72,48 @@ function tokenize(t: string): string[] {
   return t.split(' ').filter(Boolean);
 }
 
+export type AmountSpan = { start: number; end: number; value: number };
+
+/** Finds every spoken/written amount in a token list (end is exclusive). */
+function findAmounts(tokens: string[]): AmountSpan[] {
+  const out: AmountSpan[] = [];
+  let i = 0;
+  while (i < tokens.length) {
+    const m = tokens[i].match(/^(\d+(?:\.\d+)?)(k|l)?$/);
+    if (m) {
+      let v = parseFloat(m[1]);
+      if (m[2] === 'k') v *= 1e3;
+      if (m[2] === 'l') v *= 1e5;
+      let end = i + 1;
+      const next = tokens[i + 1];
+      if (next && HUNDRED.has(next)) {
+        v *= 100;
+        end++;
+      } else if (next && BIG[next]) {
+        v *= BIG[next];
+        end++;
+      }
+      if (v > 0) {
+        out.push({ start: i, end, value: v });
+        i = end;
+        continue;
+      }
+    }
+    const r = readNumberWords(tokens, i);
+    if (r) {
+      out.push({ start: i, end: r.end, value: r.value });
+      i = r.end;
+      continue;
+    }
+    i++;
+  }
+  return out;
+}
+
 /** Finds the first spoken/written amount. */
 export function extractAmount(text: string): number | null {
-  const t = normalizeText(text);
-  const tokens = tokenize(t);
-
-  // 1) digits, optionally followed by a multiplier word ("2 hazar", "1.5 lakh", "2k")
-  for (let i = 0; i < tokens.length; i++) {
-    const m = tokens[i].match(/^(\d+(?:\.\d+)?)(k|l)?$/);
-    if (!m) continue;
-    let v = parseFloat(m[1]);
-    if (m[2] === 'k') v *= 1e3;
-    if (m[2] === 'l') v *= 1e5;
-    const next = tokens[i + 1];
-    if (next && HUNDRED.has(next)) v *= 100;
-    else if (next && BIG[next]) v *= BIG[next];
-    if (v > 0) return v;
-  }
-
-  // 2) number words ("do hazar paanch sau", "dhai lakh", "pachas rupay")
-  for (let start = 0; start < tokens.length; start++) {
-    const r = readNumberWords(tokens, start);
-    if (r) return r;
-  }
-  return null;
+  const spans = findAmounts(tokenize(normalizeText(text)));
+  return spans.length ? spans[0].value : null;
 }
 
 const AMOUNT_FOLLOWERS = new Set(['rupay', 'rupaye', 'rupees', 'rupee', 'rs', 'ka', 'ki', 'ke', 'روپے', 'روپیہ', 'کا', 'کی', 'کے']);
@@ -109,7 +127,7 @@ function isUnit(tok: string): boolean {
  * multiplier (sau/hazar/lakh) or is followed by a currency/possessive word, so
  * "ek burger" or "mujhe do" are not mistaken for amounts.
  */
-function readNumberWords(tokens: string[], start: number): number | null {
+function readNumberWords(tokens: string[], start: number): { value: number; end: number } | null {
   const first = tokens[start];
   if (!isUnit(first) && !HUNDRED.has(first) && !BIG[first]) return null;
   if (first === 'so' || first === 'k') return null;
@@ -132,7 +150,7 @@ function readNumberWords(tokens: string[], start: number): number | null {
   const v = total + current;
   if (v <= 0) return null;
   const next = tokens[i];
-  if (usedMultiplier || (next && AMOUNT_FOLLOWERS.has(next))) return v;
+  if (usedMultiplier || (next && AMOUNT_FOLLOWERS.has(next))) return { value: v, end: i };
   return null;
 }
 
@@ -178,4 +196,57 @@ export function parseVoice(text: string, categories: VoiceCategory[]): VoiceResu
     note: text.trim(),
     confident: amount !== null && categoryKey !== null,
   };
+}
+
+const SEPARATORS = new Set(['aur', 'phir', 'or', 'and', 'then', 'also', 'aurr', 'اور', 'پھر']);
+const PUNCT_SPLIT = /(?<!\d)[,،.۔;!?\n]+|[,،.۔;!?\n]+(?!\d)/;
+
+/**
+ * Splits one long spoken sentence into one segment per amount, so
+ * "1800 ki machli khai aur 200 ka petrol dalwaya, beta doctor ko dikhaya 1700 lage"
+ * becomes three segments. Segments without an amount are merged into the next one.
+ */
+export function splitSegments(text: string): string[] {
+  const chunks: string[][] = [];
+  for (const part of text.split(PUNCT_SPLIT)) {
+    const tokens = tokenize(normalizeText(part));
+    let cur: string[] = [];
+    for (const tok of tokens) {
+      if (SEPARATORS.has(tok)) {
+        if (cur.length) chunks.push(cur);
+        cur = [];
+      } else cur.push(tok);
+    }
+    if (cur.length) chunks.push(cur);
+  }
+
+  const segments: string[] = [];
+  let pending: string[] = [];
+  for (const chunk of chunks) {
+    pending = pending.concat(chunk);
+    const spans = findAmounts(pending);
+    if (!spans.length) continue;
+    // several amounts without any separator: cut between them
+    let from = 0;
+    for (let k = 1; k < spans.length; k++) {
+      const prev = spans[k - 1];
+      const cur = spans[k];
+      const after = pending.slice(cur.end, cur.end + 3);
+      const amountFirst = after.some((w) => ['ka', 'ki', 'ke', 'کا', 'کی', 'کے'].includes(w));
+      const cut = amountFirst ? cur.start : Math.max(prev.end, Math.floor((prev.end + cur.start) / 2));
+      segments.push(pending.slice(from, cut).join(' '));
+      from = cut;
+    }
+    segments.push(pending.slice(from).join(' '));
+    pending = [];
+  }
+  if (!segments.length && pending.length) segments.push(pending.join(' '));
+  return segments;
+}
+
+/** Understands a sentence that may contain several entries. Only segments with an amount are returned. */
+export function parseVoiceMulti(text: string, categories: VoiceCategory[]): VoiceResult[] {
+  const results = splitSegments(text).map((seg) => parseVoice(seg, categories));
+  const withAmount = results.filter((r) => r.amount !== null);
+  return withAmount.length ? withAmount : [parseVoice(text, categories)];
 }
